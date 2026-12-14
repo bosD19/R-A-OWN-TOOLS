@@ -1,13 +1,28 @@
 
-name: Build NBA2K20 APK from ZIP
+name: Build R-A OBB Tools APK
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: "APK build variant"
+        required: true
+        type: choice
+        options:
+          - lean
+          - decode
+          - full
+        default: full
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
+
+concurrency:
+  group: ra-obb-tools-build
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -15,20 +30,37 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Extract uploaded ZIP
+        id: extract
         run: |
-          ZIP=$(find . -maxdepth 1 -name "*.zip" -print -quit)
+          set -e
+
+          ZIP=$(find . -maxdepth 1 -type f -name "*.zip" -print -quit)
+
           if [ -z "$ZIP" ]; then
-            echo "ZIP file not found!"
+            echo "::error::Walang ZIP file sa repository root."
+            echo "I-upload ang R-A_OBB_Tools_Shader_Embed_Pipeline.zip."
             exit 1
           fi
-          mkdir source
-          unzip -q "$ZIP" -d source
-          cp -a source/. .
-          test -f buildozer.spec
+
+          echo "Found ZIP: $ZIP"
+
+          mkdir -p extracted
+          unzip -q "$ZIP" -d extracted
+
+          PROJECT_DIR=$(find extracted -type f -name "buildozer.spec" -print -quit | xargs dirname)
+
+          if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/main.py" ]; then
+            echo "::error::Hindi makita ang valid Android project."
+            find extracted -maxdepth 4 -type f | head -80
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found: $PROJECT_DIR"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -44,25 +76,103 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip \
-            autoconf libtool pkg-config zlib1g-dev \
-            libncurses5-dev libncursesw5-dev cmake \
-            libffi-dev libssl-dev automake \
-            libltdl-dev build-essential
+          sudo apt-get install -y \
+            git zip unzip autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev \
+            cmake libffi-dev libssl-dev automake \
+            libltdl-dev build-essential libtinfo6
 
       - name: Install Buildozer
         run: |
           python -m pip install --upgrade pip
-          pip install "buildozer==1.5.0" "cython<3" \
+          pip install \
+            "buildozer==1.5.0" \
+            "cython<3" \
             virtualenv setuptools wheel pillow numpy
+
+      - name: Select build variant
+        run: |
+          cd "$PROJECT_DIR"
+
+          VARIANT="${{ github.event.inputs.variant || 'full' }}"
+
+          case "$VARIANT" in
+            full)
+              if [ -f buildozer.spec.full ]; then
+                cp buildozer.spec.full buildozer.spec
+              fi
+              ;;
+            decode)
+              if [ -f buildozer.spec.decode ]; then
+                cp buildozer.spec.decode buildozer.spec
+              fi
+              ;;
+            lean)
+              echo "Using default buildozer.spec"
+              ;;
+          esac
+
+          echo "Selected variant: $VARIANT"
+
+      - name: Check Python source
+        run: |
+          cd "$PROJECT_DIR"
+          python -m py_compile main.py
+          python -m py_compile nba2k20/roster_core.py
+          echo "Python checks passed."
 
       - name: Build APK
         run: |
-          buildozer -v android debug
+          set -o pipefail
+          cd "$PROJECT_DIR"
 
-      - name: Upload APK
+          for attempt in 1 2 3; do
+            if buildozer -v android debug 2>&1 | tee build.log; then
+              exit 0
+            fi
+
+            echo "Build attempt $attempt failed."
+            if [ "$attempt" -lt 3 ]; then
+              sleep 20
+            fi
+          done
+
+          exit 1
+
+      - name: Prepare APK
+        if: success()
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+
+          APK=$(find bin -maxdepth 1 -type f -name "*.apk" -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Walang APK na nalikha."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$APK" "$GITHUB_WORKSPACE/output/RA-OBB-Tools-debug.apk"
+
+          ls -lh "$GITHUB_WORKSPACE/output/"
+
+      - name: Upload APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: NBA2K20-Android-APK
-          path: bin/*.apk
+          name: RA-OBB-Tools-debug
+          path: output/RA-OBB-Tools-debug.apk
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RA-OBB-Tools-build-log
+          path: |
+            extracted/**/build.log
+            extracted/**/.buildozer/android/platform/build-*/dists/**/build.log
+          if-no-files-found: ignore
+          retention-days: 7
